@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GaugeBox setup</title>
+<style>
+  :root {
+    --bg: #f6f6f4; --card: #fff; --ink: #1d1d1b; --quiet: #6b6b66; --line: #deddd8;
+    --accent: #c8102e; --ok: #1f7a3a; --warn: #a15c00;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #151514; --card: #1f1f1d; --ink: #ecebe7; --quiet: #a3a29c; --line: #34342f; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--ink); }
+  header { position: sticky; top: 0; z-index: 5; background: var(--card); border-bottom: 1px solid var(--line);
+           padding: 10px 14px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; flex: 1; }
+  #status { font-size: 13px; color: var(--quiet); width: 100%; }
+  main { max-width: 720px; margin: 0 auto; padding: 12px; }
+  section, details.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+            padding: 12px 14px; margin-bottom: 12px; }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  summary { cursor: pointer; font-weight: 600; display: flex; justify-content: space-between; gap: 8px; }
+  summary .live { font-weight: 400; color: var(--quiet); font-variant-numeric: tabular-nums; }
+  label { display: block; font-size: 12px; color: var(--quiet); margin-top: 8px; }
+  input, select { width: 100%; font: inherit; padding: 8px; border: 1px solid var(--line); border-radius: 6px;
+                  background: var(--bg); color: var(--ink); }
+  input[type=checkbox] { width: auto; }
+  input[type=range] { padding: 0; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 0 10px; }
+  .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0 10px; }
+  button { font: inherit; padding: 9px 14px; border-radius: 6px; border: 1px solid var(--line);
+           background: var(--card); color: var(--ink); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  td, th { border-bottom: 1px solid var(--line); padding: 4px; text-align: left; font-size: 13px; }
+  td input { padding: 5px; }
+  .learn { border: 1px dashed var(--accent); border-radius: 8px; padding: 8px 10px; margin-top: 10px; }
+  .hint { font-size: 12px; color: var(--quiet); margin: 4px 0 0; }
+  .bad { color: var(--accent); } .good { color: var(--ok); }
+  #toast { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); background: var(--ink); color: var(--bg);
+           padding: 8px 14px; border-radius: 6px; font-size: 14px; display: none; max-width: 90vw; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>GaugeBox setup</h1>
+  <button id="connectBtn" class="primary">Connect</button>
+  <button id="demoBtn" title="Try the app without a box">Demo</button>
+  <div id="status">Not connected. Use Chrome on Android, with Bluetooth on.</div>
+</header>
+
+<main id="app" hidden>
+  <section>
+    <h2>Data source</h2>
+    <div class="row">
+      <div>
+        <label for="source">Where the data comes from</label>
+        <select id="source">
+          <option value="obd">OBD-II port (standard car)</option>
+          <option value="ecu">Aftermarket ECU (CAN broadcast)</option>
+        </select>
+      </div>
+      <div>
+        <label for="bitrate">CAN speed</label>
+        <select id="bitrate">
+          <option value="125000">125 kbit/s</option>
+          <option value="250000">250 kbit/s</option>
+          <option value="500000">500 kbit/s</option>
+          <option value="1000000">1 Mbit/s</option>
+        </select>
+      </div>
+    </div>
+    <p class="hint">Changing either restarts the box after you save.</p>
+    <label for="brightness">Gauge lighting brightness: <span id="brightnessVal"></span></label>
+    <input id="brightness" type="range" min="0" max="1" step="0.05">
+  </section>
+
+  <div id="channels"></div>
+
+  <section>
+    <div class="actions">
+      <button id="sendBtn" class="primary">Save to box</button>
+      <button id="reloadBtn">Reload from box</button>
+      <button id="exportBtn">Export file</button>
+      <button id="importBtn">Import file</button>
+      <input id="importFile" type="file" accept=".json,application/json" hidden>
+    </div>
+    <p class="hint">Changes are tried on the gauges straight away only after "Save to box".</p>
+  </section>
+</main>
+
+<div id="toast"></div>
+
+<script>
+"use strict";
+// ---- Bluetooth transport: one JSON object per line over the Nordic UART service ----
+const NUS = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const NUS_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"; // phone writes here
+const NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"; // box notifies here
+
+class BleLink {
+  async connect() {
+    this.device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: "GaugeBox" }, { services: [NUS] }], optionalServices: [NUS] });
+    this.device.addEventListener("gattserverdisconnected", () => this.onclose && this.onclose());
+    const server = await this.device.gatt.connect();
+    const svc = await server.getPrimaryService(NUS);
+    this.rx = await svc.getCharacteristic(NUS_RX);
+    this.tx = await svc.getCharacteristic(NUS_TX);
+    this.buf = "";
+    this.waiters = [];
+    this.tx.addEventListener("characteristicvaluechanged", e => {
+      this.buf += new TextDecoder().decode(e.target.value);
+      let i;
+      while ((i = this.buf.indexOf("\n")) >= 0) {
+        const line = this.buf.slice(0, i); this.buf = this.buf.slice(i + 1);
+        const w = this.waiters.shift();
+        if (w) { try { w.resolve(JSON.parse(line)); } catch (err) { w.reject(err); } }
+      }
+    });
+    await this.tx.startNotifications();
+    this.chain = Promise.resolve();
+  }
+  // Commands are sent one at a time; each gets exactly one reply line.
+  send(obj) {
+    const run = async () => {
+      const bytes = new TextEncoder().encode(JSON.stringify(obj) + "\n");
+      const reply = new Promise((resolve, reject) => {
+        const w = { resolve, reject };
+        this.waiters.push(w);
+        setTimeout(() => { const k = this.waiters.indexOf(w); if (k >= 0) { this.waiters.splice(k, 1); reject(new Error("box did not answer")); } }, 5000);
+      });
+      for (let off = 0; off < bytes.length; off += 180) {
+        await this.rx.writeValueWithResponse(bytes.slice(off, off + 180));
+      }
+      return reply;
+    };
+    const p = this.chain.then(run, run);
+    this.chain = p.catch(() => {});
+    return p;
+  }
+  disconnect() { if (this.device && this.device.gatt.connected) this.device.gatt.disconnect(); }
+}
+
+// ---- Demo box: answers like the real firmware, for trying the app without hardware ----
+class DemoLink {
+  async connect() {
+    const ch = i => ({ name: `Gauge ${i + 1}`, unit: "", mode: "off", source: "obd", obd: 0,
+      can: { id: 0, ext: false, start: 0, len: 8, order: "intel", signed: false, scale: 1, offset: 0 },
+      curve: [], safe: 0, timeout_ms: 500, smoothing: 0.3 });
+    this.cfg = { version: 1, source: "obd", bitrate: 500000, channels: [0, 1, 2, 3, 4, 5].map(ch),
+      tach: { ...ch(0), name: "Tach", unit: "rpm", obd: 12 }, speed: { ...ch(0), name: "Speed", unit: "km/h", obd: 13 },
+      tach_ppr: 2, speed_ppkm: 0, brightness: 1 };
+    Object.assign(this.cfg.channels[0], { name: "Boost", unit: "kPa", mode: "ratio", obd: 0xF0,
+      curve: [[-100, 0.1], [0, 0.37], [200, 0.9]], safe: 0 });
+    Object.assign(this.cfg.channels[1], { name: "Coolant", unit: "C", mode: "resistance", obd: 5,
+      curve: [[40, 1100], [80, 330], [110, 140]], safe: 0 });
+    this.override = {};
+    this.t0 = Date.now();
+  }
+  value(i, c) {
+    const t = (Date.now() - this.t0) / 1000;
+    const span = { 0xF0: [-60, 120], 5: [70, 95], 0x5C: [80, 115], 0x0A: [280, 320], 0x0C: [800, 6500], 0x0D: [0, 120] }[c.obd] || [0, 100];
+    return span[0] + (span[1] - span[0]) * (Math.sin(t * 0.4 + i) + 1) / 2;
+  }
+  async send(m) {
+    await new Promise(r => setTimeout(r, 60));
+    const ok = extra => ({ ok: true, ...extra });
+    const err = e => ({ ok: false, error: e });
+    const all = [...this.cfg.channels, this.cfg.tach, this.cfg.speed];
+    switch (m.cmd) {
+      case "hello": return ok({ fw: "demo", channels: 6 });
+      case "get_config": return ok({ config: structuredClone(this.cfg) });
+      case "set_config": {
+        const c = m.config;
+        for (const k of ["source", "bitrate", "tach_ppr", "speed_ppkm", "brightness"]) if (k in c) this.cfg[k] = c[k];
+        if (c.channels) c.channels.forEach((x, i) => { if (x) this.cfg.channels[i] = { ...this.cfg.channels[i], ...x }; });
+        if (c.tach) Object.assign(this.cfg.tach, c.tach);
+        if (c.speed) Object.assign(this.cfg.speed, c.speed);
+        return ok();
+      }
+      case "save": return ok();
+      case "live": return ok({ live: all.map((c, i) => {
+        const learning = i in this.override;
+        const v = c.mode === "off" ? c.safe : this.value(i, c);
+        return { v, out: learning ? this.override[i] : c.mode === "pulse" ? v : interp(c.curve, v), stale: c.mode === "off", learn: learning };
+      }) });
+      case "learn":
+        if (this.cfg.channels[m.ch].mode === "off") return err("set the channel's mode before learning");
+        this.override[m.ch] = m.output; return ok();
+      case "learn_point": {
+        if (!(m.ch in this.override)) return err("move the needle with learn first");
+        const cv = this.cfg.channels[m.ch].curve.filter(p => p[0] !== m.x);
+        cv.push([m.x, this.override[m.ch]]); cv.sort((a, b) => a[0] - b[0]);
+        this.cfg.channels[m.ch].curve = cv; return ok({ curve: cv });
+      }
+      case "learn_end":
+        if (m.ch === -1) this.override = {}; else delete this.override[m.ch]; return ok();
+      case "clear_curve": this.cfg.channels[m.ch].curve = []; return ok();
+      default: return err("unknown cmd");
+    }
+  }
+  disconnect() { this.onclose && this.onclose(); }
+}
+
+function interp(curve, x) {
+  if (!curve.length) return 0;
+  if (x <= curve[0][0]) return curve[0][1];
+  for (let i = 1; i < curve.length; i++) if (x <= curve[i][0]) {
+    const [x0, y0] = curve[i - 1], [x1, y1] = curve[i];
+    return y0 + (x - x0) / (x1 - x0) * (y1 - y0);
+  }
+  return curve[curve.length - 1][1];
+}
+
+// ---- UI ------------------------------------------------------------------------------
+const $ = id => document.getElementById(id);
+const OBD_VALUES = [
+  [0xF0, "Boost (manifold minus atmosphere)", "kPa"], [0x0B, "Manifold pressure (absolute)", "kPa"],
+  [0x05, "Coolant temperature", "C"], [0x5C, "Oil temperature (some cars)", "C"],
+  [0x0F, "Intake air temperature", "C"], [0x0A, "Fuel pressure (some cars)", "kPa"],
+  [0x23, "Fuel rail pressure (some cars)", "kPa"], [0x0C, "Engine speed", "rpm"],
+  [0x0D, "Vehicle speed", "km/h"], [0x42, "Battery voltage", "V"]];
+let link = null, cfg = null, liveTimer = null, busy = false;
+
+function toast(msg, bad) {
+  const t = $("toast"); t.textContent = msg; t.style.display = "block";
+  t.style.background = bad ? "var(--accent)" : "";
+  clearTimeout(toast.h); toast.h = setTimeout(() => t.style.display = "none", 3500);
+}
+function setStatus(msg) { $("status").textContent = msg; }
+
+async function cmd(obj) {
+  const r = await link.send(obj);
+  if (!r.ok) throw new Error(r.error || "box refused");
+  return r;
+}
+
+async function start(l, label) {
+  try {
+    setStatus("Connecting…");
+    await l.connect();
+    link = l;
+    link.onclose = () => { stopLive(); link = null; $("app").hidden = true; $("connectBtn").textContent = "Connect"; setStatus("Disconnected."); };
+    const hi = await cmd({ cmd: "hello" });
+    setStatus(`Connected to ${label}, firmware ${hi.fw}.`);
+    $("connectBtn").textContent = "Disconnect";
+    await reload();
+    $("app").hidden = false;
+    startLive();
+  } catch (e) {
+    setStatus("Could not connect: " + e.message);
+  }
+}
+
+$("connectBtn").onclick = () => {
+  if (link) { link.disconnect(); return; }
+  if (!navigator.bluetooth) { setStatus("This browser has no Web Bluetooth. Use Chrome on Android."); return; }
+  start(new BleLink(), "GaugeBox");
+};
+$("demoBtn").onclick = () => { if (link) link.disconnect(); start(new DemoLink(), "the demo box"); };
+
+async function reload() {
+  cfg = (await cmd({ cmd: "get_config" })).config;
+  render();
+}
+
+function render() {
+  $("source").value = cfg.source;
+  $("bitrate").value = String(cfg.bitrate);
+  $("brightness").value = cfg.brightness;
+  $("brightnessVal").textContent = Math.round(cfg.brightness * 100) + "%";
+  const host = $("channels"); host.innerHTML = "";
+  cfg.channels.forEach((c, i) => host.appendChild(channelCard(c, i, false)));
+  host.appendChild(channelCard(cfg.tach, 6, true));
+  host.appendChild(channelCard(cfg.speed, 7, true));
+}
+
+$("source").onchange = e => cfg.source = e.target.value;
+$("bitrate").onchange = e => cfg.bitrate = Number(e.target.value);
+$("brightness").oninput = e => { cfg.brightness = Number(e.target.value); $("brightnessVal").textContent = Math.round(cfg.brightness * 100) + "%"; };
+
+function el(tag, props = {}, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k.startsWith("on")) n[k] = v; else if (k in n) n[k] = v; else n.setAttribute(k, v);
+  }
+  for (const k of kids) n.append(k);
+  return n;
+}
+function field(label, input) { return el("div", {}, el("label", { textContent: label }), input); }
+function numInput(obj, key, step = "any") {
+  return el("input", { type: "number", step, value: obj[key], oninput: e => obj[key] = Number(e.target.value) });
+}
+
+function channelCard(c, idx, pulse) {
+  const isPulse = pulse;
+  const card = el("details", { className: "card" });
+  const live = el("span", { className: "live", id: "live" + idx });
+  card.append(el("summary", {}, el("span", { textContent: (idx < 6 ? `${idx + 1}. ` : "") + c.name }), live));
+
+  const modes = isPulse ? [["off", "Off"], ["pulse", "On"]]
+    : [["off", "Off"], ["resistance", "Resistive sender (temps, older gauges)"], ["ratio", "0-5V sensor (boost, pressure)"]];
+  const modeSel = el("select", { onchange: e => { c.mode = e.target.value; redraw(); } },
+    ...modes.map(([v, t]) => el("option", { value: v, textContent: t, selected: c.mode === v })));
+  const body = el("div");
+  card.append(body);
+
+  function redraw() {
+    body.innerHTML = "";
+    body.append(el("div", { className: "row" },
+      field("Name", el("input", { value: c.name, maxLength: 15, oninput: e => { c.name = e.target.value; card.querySelector("summary span").textContent = (idx < 6 ? `${idx + 1}. ` : "") + c.name; } })),
+      field("Unit", el("input", { value: c.unit, maxLength: 7, oninput: e => c.unit = e.target.value }))));
+    body.append(field(isPulse ? "Output" : "Gauge type", modeSel));
+    if (c.mode === "off") return;
+
+    const srcSel = el("select", { onchange: e => { c.source = e.target.value; redraw(); } },
+      el("option", { value: "obd", textContent: "OBD-II value", selected: c.source === "obd" }),
+      el("option", { value: "can", textContent: "CAN signal from ECU", selected: c.source === "can" }));
+    body.append(field("Data", srcSel));
+    if (c.source === "obd") {
+      body.append(field("OBD-II value", el("select", { onchange: e => { c.obd = Number(e.target.value); const u = OBD_VALUES.find(o => o[0] === c.obd); if (u && !c.unit) c.unit = u[2]; } },
+        ...OBD_VALUES.map(([v, t, u]) => el("option", { value: v, textContent: `${t} (${u})`, selected: c.obd === v })))));
+    } else {
+      const s = c.can;
+      body.append(el("div", { className: "row3" },
+        field("CAN ID (hex)", el("input", { value: s.id.toString(16).toUpperCase(), oninput: e => s.id = parseInt(e.target.value || "0", 16) || 0 })),
+        field("Start bit", numInput(s, "start", "1")),
+        field("Length (bits)", numInput(s, "len", "1"))));
+      body.append(el("div", { className: "row3" },
+        field("Byte order", el("select", { onchange: e => s.order = e.target.value },
+          el("option", { value: "intel", textContent: "Intel (little)", selected: s.order === "intel" }),
+          el("option", { value: "motorola", textContent: "Motorola (big)", selected: s.order === "motorola" }))),
+        field("Scale", numInput(s, "scale")),
+        field("Offset", numInput(s, "offset"))));
+      body.append(el("div", { className: "row" },
+        el("label", {}, el("input", { type: "checkbox", checked: s.signed, onchange: e => s.signed = e.target.checked }), " Signed"),
+        el("label", {}, el("input", { type: "checkbox", checked: s.ext, onchange: e => s.ext = e.target.checked }), " 29-bit ID")));
+    }
+    body.append(el("div", { className: "row3" },
+      field(`Value if data stops (${c.unit || "units"})`, numInput(c, "safe")),
+      field("Data timeout (ms)", numInput(c, "timeout_ms", "1")),
+      field("Smoothing (0-0.95)", numInput(c, "smoothing", "0.05"))));
+
+    if (isPulse) {
+      const key = idx === 6 ? "tach_ppr" : "speed_ppkm";
+      body.append(field(idx === 6 ? "Pulses per engine rev (4-cyl = 2, 6-cyl = 3)" : "Pulses per km", numInput(cfg, key)));
+      return;
+    }
+    body.append(curveEditor(c, idx));
+  }
+  redraw();
+  return card;
+}
+
+function curveEditor(c, idx) {
+  const ratio = c.mode === "ratio";
+  const yLabel = ratio ? "Output (fraction of 5V)" : "Output (ohms)";
+  const wrap = el("div");
+  const table = el("table");
+  function drawTable() {
+    table.innerHTML = "";
+    table.append(el("tr", {}, el("th", { textContent: `Dial value (${c.unit || "units"})` }), el("th", { textContent: yLabel }), el("th")));
+    c.curve.forEach((p, k) => table.append(el("tr", {},
+      el("td", {}, el("input", { type: "number", step: "any", value: p[0], onchange: e => { p[0] = Number(e.target.value); c.curve.sort((a, b) => a[0] - b[0]); drawTable(); } })),
+      el("td", {}, el("input", { type: "number", step: "any", value: p[1], onchange: e => p[1] = Number(e.target.value) })),
+      el("td", {}, el("button", { textContent: "✕", title: "Remove point", onclick: () => { c.curve.splice(k, 1); drawTable(); } })))));
+  }
+  drawTable();
+  wrap.append(el("label", { textContent: "Calibration curve" }), table,
+    el("div", { className: "actions" },
+      el("button", { textContent: "Add point", onclick: () => { const last = c.curve[c.curve.length - 1]; c.curve.push(last ? [last[0] + 10, last[1]] : [0, ratio ? 0.5 : 500]); drawTable(); } }),
+      el("button", { textContent: "Learn from the gauge", onclick: () => learn.hidden = !learn.hidden })));
+
+  // Learn mode: move the needle to a dial mark, then save that mark as a point.
+  const max = ratio ? 1 : 3000;
+  const step = ratio ? 0.001 : 1;
+  const startVal = ratio ? 0.5 : 500;
+  const outNum = el("input", { type: "number", step, min: 0, max: ratio ? 1 : 100000, value: startVal });
+  const slider = el("input", { type: "range", min: 0, max, step, value: startVal });
+  const mark = el("input", { type: "number", step: "any", placeholder: "e.g. 80" });
+  let pending = null;
+  async function drive(v) {
+    outNum.value = v; slider.value = Math.min(v, max);
+    pending = v;
+    if (busy) return;
+    busy = true;
+    try { while (pending !== null) { const x = pending; pending = null; await cmd({ cmd: "learn", ch: idx, output: x }); } }
+    catch (e) { toast(e.message, true); }
+    finally { busy = false; }
+  }
+  slider.oninput = e => drive(Number(e.target.value));
+  outNum.onchange = e => drive(Number(e.target.value));
+  const learn = el("div", { className: "learn", hidden: true },
+    el("p", { className: "hint", textContent: "Save this channel to the box first. Then drag until the needle sits exactly on a dial mark, type what the dial reads there, and save the point. Do 5 to 8 marks across the dial." }),
+    field(yLabel, slider), outNum,
+    field(`Dial reads (${c.unit || "units"})`, mark),
+    el("div", { className: "actions" },
+      el("button", { className: "primary", textContent: "Save point", onclick: async () => {
+        if (mark.value === "") { toast("Type what the dial reads first", true); return; }
+        try { const r = await cmd({ cmd: "learn_point", ch: idx, x: Number(mark.value) }); c.curve = r.curve; drawTable(); mark.value = ""; toast("Point saved. Use 'Save to box' to keep it after power-off."); }
+        catch (e) { toast(e.message, true); } } }),
+      el("button", { textContent: "Finish", onclick: async () => {
+        try { await cmd({ cmd: "learn_end", ch: idx }); learn.hidden = true; } catch (e) { toast(e.message, true); } } })));
+  wrap.append(learn);
+  return wrap;
+}
+
+// ---- save / load ---------------------------------------------------------------------
+$("sendBtn").onclick = async () => {
+  try {
+    await cmd({ cmd: "set_config", config: cfg });
+    await cmd({ cmd: "save" });
+    toast("Saved to the box.");
+  } catch (e) { toast(e.message, true); }
+};
+$("reloadBtn").onclick = () => reload().catch(e => toast(e.message, true));
+$("exportBtn").onclick = () => {
+  const a = el("a", { href: URL.createObjectURL(new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" })), download: "gaugebox-config.json" });
+  a.click();
+};
+$("importBtn").onclick = () => $("importFile").click();
+$("importFile").onchange = async e => {
+  try { cfg = JSON.parse(await e.target.files[0].text()); render(); toast("Loaded. Check it, then 'Save to box'."); }
+  catch (err) { toast("Not a valid config file", true); }
+};
+
+// ---- live values ---------------------------------------------------------------------
+function fmt(v) { return Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1); }
+function startLive() {
+  stopLive();
+  liveTimer = setInterval(async () => {
+    if (busy || !link) return;
+    try {
+      const r = await cmd({ cmd: "live" });
+      r.live.forEach((x, i) => {
+        const n = $("live" + i); if (!n) return;
+        const c = i < 6 ? cfg.channels[i] : i === 6 ? cfg.tach : cfg.speed;
+        if (c.mode === "off") { n.textContent = "off"; n.className = "live"; return; }
+        const out = c.mode === "ratio" ? `${(x.out * 100).toFixed(0)}% of 5V` : c.mode === "resistance" ? `${x.out.toFixed(0)} Ω` : "";
+        n.textContent = x.learn ? `learning · ${out}` : x.stale ? "no data" : `${fmt(x.v)} ${c.unit}${out ? " · " + out : ""}`;
+        n.className = "live " + (x.stale && !x.learn ? "bad" : "");
+      });
+    } catch (e) { /* keep polling; a slow reply is normal while saving */ }
+  }, 700);
+}
+function stopLive() { clearInterval(liveTimer); liveTimer = null; }
+</script>
+</body>
+</html>
