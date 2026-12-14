@@ -78,8 +78,43 @@
       </div>
     </div>
     <p class="hint">Changing either restarts the box after you save.</p>
-    <label for="brightness">Gauge lighting brightness: <span id="brightnessVal"></span></label>
+  </section>
+
+  <section>
+    <h2>Lighting</h2>
+    <p class="hint">The gauge lights come on with the car's headlights (headlight/dash-light wire) and go off with them.</p>
+    <label for="brightness">Brightness: <span id="brightnessVal"></span></label>
     <input id="brightness" type="range" min="0" max="1" step="0.05">
+  </section>
+
+  <section>
+    <h2>Ignition sweep</h2>
+    <p class="hint">When the ignition comes on, every calibrated gauge runs its needle up to full scale and back.</p>
+    <div class="row3">
+      <div>
+        <label for="sweepStyle">Style</label>
+        <select id="sweepStyle">
+          <option value="off">Off</option>
+          <option value="sweep">Smooth sweep</option>
+          <option value="snap">Snap to max</option>
+        </select>
+      </div>
+      <div>
+        <label for="sweepMs">Time (seconds)</label>
+        <input id="sweepMs" type="number" min="0.5" max="5" step="0.1">
+      </div>
+      <div>
+        <label for="sweepFlash">Flash lights</label>
+        <select id="sweepFlash">
+          <option value="false">No</option>
+          <option value="true">Yes</option>
+        </select>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="sweepBtn">Try it now</button>
+    </div>
+    <p class="hint">Press "Save to box" first: "Try it now" runs what the box has, and only while the gauges are powered.</p>
   </section>
 
   <div id="channels"></div>
@@ -157,7 +192,7 @@ class DemoLink {
       curve: [], safe: 0, timeout_ms: 500, smoothing: 0.3 });
     this.cfg = { version: 1, source: "obd", bitrate: 500000, channels: [0, 1, 2, 3, 4, 5].map(ch),
       tach: { ...ch(0), name: "Tach", unit: "rpm", obd: 12 }, speed: { ...ch(0), name: "Speed", unit: "km/h", obd: 13 },
-      tach_ppr: 2, speed_ppkm: 0, brightness: 1 };
+      tach_ppr: 2, speed_ppkm: 0, brightness: 1, sweep: { style: "off", ms: 2000, flash: false } };
     Object.assign(this.cfg.channels[0], { name: "Boost", unit: "kPa", mode: "ratio", obd: 0xF0,
       curve: [[-100, 0.1], [0, 0.37], [200, 0.9]], safe: 0 });
     Object.assign(this.cfg.channels[1], { name: "Coolant", unit: "C", mode: "resistance", obd: 5,
@@ -181,12 +216,19 @@ class DemoLink {
       case "set_config": {
         const c = m.config;
         for (const k of ["source", "bitrate", "tach_ppr", "speed_ppkm", "brightness"]) if (k in c) this.cfg[k] = c[k];
+        if (c.sweep) {
+          const s = { ...this.cfg.sweep, ...c.sweep };
+          if (!["off", "sweep", "snap"].includes(s.style)) return err("sweep style must be \"off\", \"sweep\" or \"snap\"");
+          if (!(s.ms >= 500 && s.ms <= 5000)) return err("sweep: time must be 500-5000 ms");
+          this.cfg.sweep = s;
+        }
         if (c.channels) c.channels.forEach((x, i) => { if (x) this.cfg.channels[i] = { ...this.cfg.channels[i], ...x }; });
         if (c.tach) Object.assign(this.cfg.tach, c.tach);
         if (c.speed) Object.assign(this.cfg.speed, c.speed);
         return ok();
       }
       case "save": return ok();
+      case "sweep": return this.cfg.sweep.style === "off" ? err("turn the sweep on first") : ok();
       case "live": return ok({ live: all.map((c, i) => {
         const learning = i in this.override;
         const v = c.mode === "off" ? c.safe : this.value(i, c);
@@ -277,6 +319,10 @@ function render() {
   $("bitrate").value = String(cfg.bitrate);
   $("brightness").value = cfg.brightness;
   $("brightnessVal").textContent = Math.round(cfg.brightness * 100) + "%";
+  cfg.sweep = cfg.sweep || { style: "off", ms: 2000, flash: false };
+  $("sweepStyle").value = cfg.sweep.style;
+  $("sweepMs").value = cfg.sweep.ms / 1000;
+  $("sweepFlash").value = String(cfg.sweep.flash);
   const host = $("channels"); host.innerHTML = "";
   cfg.channels.forEach((c, i) => host.appendChild(channelCard(c, i, false)));
   host.appendChild(channelCard(cfg.tach, 6, true));
@@ -285,6 +331,12 @@ function render() {
 
 $("source").onchange = e => cfg.source = e.target.value;
 $("bitrate").onchange = e => cfg.bitrate = Number(e.target.value);
+$("sweepStyle").onchange = e => cfg.sweep.style = e.target.value;
+$("sweepMs").oninput = e => cfg.sweep.ms = Math.round(Number(e.target.value) * 1000);
+$("sweepFlash").onchange = e => cfg.sweep.flash = e.target.value === "true";
+$("sweepBtn").onclick = async () => {
+  try { await cmd({ cmd: "sweep" }); toast("Sweeping."); } catch (e) { toast(e.message, true); }
+};
 $("brightness").oninput = e => { cfg.brightness = Number(e.target.value); $("brightnessVal").textContent = Math.round(cfg.brightness * 100) + "%"; };
 
 function el(tag, props = {}, ...kids) {
