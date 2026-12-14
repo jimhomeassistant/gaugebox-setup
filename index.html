@@ -117,6 +117,37 @@
     <p class="hint">Press "Save to box" first: "Try it now" runs what the box has, and only while the gauges are powered.</p>
   </section>
 
+  <section>
+    <h2>Bluetooth security</h2>
+    <p class="hint">Only phones paired with this PIN can change settings. A new phone can pair only in the
+      first 3 minutes after the ignition is switched on. The first time, Android asks for the PIN: the
+      factory PIN is 123456, so change it here.</p>
+    <div class="row">
+      <div>
+        <label for="pin">Pairing PIN (6 digits)</label>
+        <input id="pin" type="text" inputmode="numeric" maxlength="6" pattern="[0-9]{6}">
+      </div>
+      <div>
+        <label>&nbsp;</label>
+        <button id="forgetBtn">Forget all phones</button>
+      </div>
+    </div>
+    <p class="hint">A new PIN applies to the next phone that pairs; save it to the box first. "Forget all phones"
+      unpairs every phone, this one too, and restarts the box.</p>
+  </section>
+
+  <section>
+    <h2>Firmware update</h2>
+    <p class="hint">Pick the firmware file (gauge_interface.bin) and send it. It takes a few minutes; keep the
+      phone close and the page open. The gauges stop for a moment while the box restarts. If the new
+      firmware doesn't start properly, the box goes back to the old one by itself.</p>
+    <input id="fwFile" type="file" accept=".bin,application/octet-stream">
+    <div class="actions">
+      <button id="fwBtn" class="primary">Update firmware</button>
+    </div>
+    <p class="hint" id="fwStatus"></p>
+  </section>
+
   <div id="channels"></div>
 
   <section>
@@ -164,13 +195,13 @@ class BleLink {
     this.chain = Promise.resolve();
   }
   // Commands are sent one at a time; each gets exactly one reply line.
-  send(obj) {
+  send(obj, timeoutMs = 5000) {
     const run = async () => {
       const bytes = new TextEncoder().encode(JSON.stringify(obj) + "\n");
       const reply = new Promise((resolve, reject) => {
         const w = { resolve, reject };
         this.waiters.push(w);
-        setTimeout(() => { const k = this.waiters.indexOf(w); if (k >= 0) { this.waiters.splice(k, 1); reject(new Error("box did not answer")); } }, 5000);
+        setTimeout(() => { const k = this.waiters.indexOf(w); if (k >= 0) { this.waiters.splice(k, 1); reject(new Error("box did not answer")); } }, timeoutMs);
       });
       for (let off = 0; off < bytes.length; off += 180) {
         await this.rx.writeValueWithResponse(bytes.slice(off, off + 180));
@@ -192,7 +223,7 @@ class DemoLink {
       curve: [], safe: 0, timeout_ms: 500, smoothing: 0.3 });
     this.cfg = { version: 1, source: "obd", bitrate: 500000, channels: [0, 1, 2, 3, 4, 5].map(ch),
       tach: { ...ch(0), name: "Tach", unit: "rpm", obd: 12 }, speed: { ...ch(0), name: "Speed", unit: "km/h", obd: 13 },
-      tach_ppr: 2, speed_ppkm: 0, brightness: 1, sweep: { style: "off", ms: 2000, flash: false } };
+      tach_ppr: 2, speed_ppkm: 0, brightness: 1, sweep: { style: "off", ms: 2000, flash: false }, pin: 123456 };
     Object.assign(this.cfg.channels[0], { name: "Boost", unit: "kPa", mode: "ratio", obd: 0xF0,
       curve: [[-100, 0.1], [0, 0.37], [200, 0.9]], safe: 0 });
     Object.assign(this.cfg.channels[1], { name: "Coolant", unit: "C", mode: "resistance", obd: 5,
@@ -215,7 +246,8 @@ class DemoLink {
       case "get_config": return ok({ config: structuredClone(this.cfg) });
       case "set_config": {
         const c = m.config;
-        for (const k of ["source", "bitrate", "tach_ppr", "speed_ppkm", "brightness"]) if (k in c) this.cfg[k] = c[k];
+        if ("pin" in c && !(Number.isInteger(c.pin) && c.pin >= 0 && c.pin <= 999999)) return err("pin must be a whole number, 0-999999");
+        for (const k of ["source", "bitrate", "tach_ppr", "speed_ppkm", "brightness", "pin"]) if (k in c) this.cfg[k] = c[k];
         if (c.sweep) {
           const s = { ...this.cfg.sweep, ...c.sweep };
           if (!["off", "sweep", "snap"].includes(s.style)) return err("sweep style must be \"off\", \"sweep\" or \"snap\"");
@@ -228,6 +260,13 @@ class DemoLink {
         return ok();
       }
       case "save": return ok();
+      case "forget_phones": return ok();
+      case "ota_begin": this.ota = { size: m.size, got: 0 }; return m.size > 0 ? ok() : err("firmware size is wrong for this box");
+      case "ota_data":
+        if (!this.ota || m.off !== this.ota.got) return err("chunk out of order");
+        this.ota.got += atob(m.b64).length; return ok();
+      case "ota_end": return this.ota && this.ota.got === this.ota.size ? ok() : err("firmware incomplete");
+      case "ota_abort": this.ota = null; return ok();
       case "sweep": return this.cfg.sweep.style === "off" ? err("turn the sweep on first") : ok();
       case "live": return ok({ live: all.map((c, i) => {
         const learning = i in this.override;
@@ -279,8 +318,8 @@ function toast(msg, bad) {
 }
 function setStatus(msg) { $("status").textContent = msg; }
 
-async function cmd(obj) {
-  const r = await link.send(obj);
+async function cmd(obj, timeoutMs) {
+  const r = await link.send(obj, timeoutMs);
   if (!r.ok) throw new Error(r.error || "box refused");
   return r;
 }
@@ -291,7 +330,8 @@ async function start(l, label) {
     await l.connect();
     link = l;
     link.onclose = () => { stopLive(); link = null; $("app").hidden = true; $("connectBtn").textContent = "Connect"; setStatus("Disconnected."); };
-    const hi = await cmd({ cmd: "hello" });
+    setStatus("Connecting… if Android asks for a PIN, type the box's pairing PIN.");
+    const hi = await cmd({ cmd: "hello" }, 60000); // the first time, pairing waits for the PIN
     setStatus(`Connected to ${label}, firmware ${hi.fw}.`);
     $("connectBtn").textContent = "Disconnect";
     await reload();
@@ -320,6 +360,7 @@ function render() {
   $("brightness").value = cfg.brightness;
   $("brightnessVal").textContent = Math.round(cfg.brightness * 100) + "%";
   cfg.sweep = cfg.sweep || { style: "off", ms: 2000, flash: false };
+  $("pin").value = cfg.pin === undefined ? "" : String(cfg.pin).padStart(6, "0");
   $("sweepStyle").value = cfg.sweep.style;
   $("sweepMs").value = cfg.sweep.ms / 1000;
   $("sweepFlash").value = String(cfg.sweep.flash);
@@ -334,6 +375,45 @@ $("bitrate").onchange = e => cfg.bitrate = Number(e.target.value);
 $("sweepStyle").onchange = e => cfg.sweep.style = e.target.value;
 $("sweepMs").oninput = e => cfg.sweep.ms = Math.round(Number(e.target.value) * 1000);
 $("sweepFlash").onchange = e => cfg.sweep.flash = e.target.value === "true";
+$("pin").oninput = e => {
+  const v = e.target.value.replace(/\D/g, "").slice(0, 6); e.target.value = v;
+  if (v.length === 6) cfg.pin = Number(v);
+};
+$("forgetBtn").onclick = async () => {
+  if (!confirm("Unpair every phone, including this one? You'll need the PIN and the ignition on to pair again.")) return;
+  try { await cmd({ cmd: "forget_phones" }); toast("All phones forgotten. The box is restarting."); } catch (e) { toast(e.message, true); }
+};
+$("fwBtn").onclick = async () => {
+  const f = $("fwFile").files[0];
+  if (!f) { toast("Pick the firmware file first.", true); return; }
+  const data = new Uint8Array(await f.arrayBuffer());
+  const hash = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", data)), b => b.toString(16).padStart(2, "0")).join("");
+  const status = msg => $("fwStatus").textContent = msg;
+  const CHUNK = 2048;
+  stopLive();
+  $("fwBtn").disabled = true;
+  try {
+    await cmd({ cmd: "ota_begin", size: data.length, sha256: hash }, 30000);
+    const t0 = Date.now();
+    for (let off = 0; off < data.length; off += CHUNK) {
+      const part = data.subarray(off, off + CHUNK);
+      let bin = ""; for (const b of part) bin += String.fromCharCode(b);
+      await cmd({ cmd: "ota_data", off, b64: btoa(bin) }, 15000);
+      const done = off + part.length, secs = (Date.now() - t0) / 1000;
+      const left = done < data.length ? `, about ${Math.ceil(secs / done * (data.length - done))} s left` : "";
+      status(`Sending: ${Math.round(done / data.length * 100)}%${left}`);
+    }
+    status("Checking the firmware…");
+    await cmd({ cmd: "ota_end" }, 30000);
+    status("Done. The box is restarting with the new firmware; connect again in a few seconds.");
+  } catch (e) {
+    status("Update failed: " + e.message + ". The box keeps its current firmware.");
+    try { await cmd({ cmd: "ota_abort" }); } catch (_) {}
+    startLive();
+  } finally {
+    $("fwBtn").disabled = false;
+  }
+};
 $("sweepBtn").onclick = async () => {
   try { await cmd({ cmd: "sweep" }); toast("Sweeping."); } catch (e) { toast(e.message, true); }
 };
